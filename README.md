@@ -1,6 +1,6 @@
 # IVF-PQ Index Builder --- Software Model
 
-A Python implementation for the **indexing stage** of an **Inverted File with Product Quantization (IVF-PQ)** approximate nearest-neighbor search (ANNS) system. Inspired by the indexing pipeline in Song et al. (*IEEE TVLSI*, June 2025), this repository trains IVF and PQ codebooks, applies optional global `int16` affine quantization, and exports compressed PQ-encoded datasets in both original and cluster-contiguous memory layouts.
+A Python implementation for the **indexing stage** of an **Inverted File with Product Quantization (IVF-PQ)** approximate nearest-neighbor search (ANNS) system. Inspired by the indexing pipeline in Song et al. (_IEEE TVLSI_, June 2025), this repository trains IVF and PQ codebooks, applies optional global `int16` affine quantization, and exports compressed PQ-encoded datasets in both original and cluster-contiguous memory layouts.
 
 > **Current status:** Only the **IVF-PQ index stage** (quantizer fitting, k-means codebook training, residual computation, PQ encoding, and `.npz`/`.npy` export) and SIFT dataset loading utilities are currently implemented. Query-stage search (`nprobe` selection, ADC distance tables, Top-K logic), recall evaluation, synthetic data fallback, and FPGA/RTL hardware models are **not** included in this codebase.
 
@@ -15,11 +15,11 @@ The implementation covers the four steps of the IVF-PQ **Index Stage**:
 
 ## 2. Current implementation
 
-| Component | Current functionality |
-| :--- | :--- |
-| `src/index.py` | `IVFPQConfig` validation, `Quantizer` (`float32` / `int16`), batched k-means (`_kmeans`, `_assign_nearest`), `IVFPQIndex` build/summary/save (`.npz` archive + `_pq_codes.npy`) |
-| `src/datasets.py` | Readers for `.fvecs` (`read_fvecs`) and `.ivecs` (`read_ivecs`) files and `load_sift_dataset` loader with optional row limits |
-| `run_bench.py` | CLI script to load a SIFT-formatted dataset, build an `IVFPQIndex`, measure build time, print index summary metadata, and export artifacts to disk |
+| Component         | Current functionality                                                                                                                                                           |
+| :---------------- | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `src/index.py`    | `IVFPQConfig` validation, `Quantizer` (`float32` / `int16`), batched k-means (`_kmeans`, `_assign_nearest`), `IVFPQIndex` build/summary/save (`.npz` archive + `_pq_codes.npy`) |
+| `src/datasets.py` | Readers for `.fvecs` (`read_fvecs`) and `.ivecs` (`read_ivecs`) files and `load_sift_dataset` loader with optional row limits                                                   |
+| `run_bench.py`    | CLI script to load a SIFT-formatted dataset, build an `IVFPQIndex`, measure build time, print index summary metadata, and export artifacts to disk                              |
 
 ### Supported modes and parameters
 
@@ -111,7 +111,8 @@ python run_bench.py --max-base 10000 --max-learn 5000 --nlist 64 --k-star 64
 
 ### Dataset expectations
 
-`load_sift_dataset` reads `<prefix>_base.fvecs`, `<prefix>_query.fvecs`, and `<prefix>_groundtruth.ivecs` from `--data-dir`.
+`load_sift_dataset` reads `<prefix>_base.fvecs`, `<prefix>_query.fvecs`, and `<prefix>_groundtruth.ivecs` from `--data-dir` (sourced from the [TEXMEX SIFT1M corpus](http://corpus-texmex.irisa.fr/)).
+
 - In `run_bench.py`, `max_queries=0` and `require_learn=False` are passed.
 - If `<prefix>_learn.fvecs` exists, it is used to fit the quantizer and train the IVF/PQ codebooks; otherwise, `IVFPQIndex.build()` trains directly on the base database vectors.
 - Note that the training set must contain at least `max(nlist, k_star)` vectors.
@@ -125,17 +126,17 @@ Running `run_bench.py` saves two files and prints index metadata and build time 
 
 ### Console summary fields
 
-| Output field | Meaning |
-| :--- | :--- |
-| `database_vectors` | Number of encoded database vectors (`N`) |
-| `dimension` | Input vector dimension (`D`) |
-| `ivf_clusters` | Number of IVF centroids (`nlist`) |
-| `pq_subvectors` | Number of PQ subspaces (`m`) |
-| `pq_centroids_per_subvector` | Number of PQ centroids per subspace (`k_star`) |
-| `bits_per_pq_code` | Bit width per PQ code (`ceil(log2(k_star))`) |
-| `pq_codes_shape` / `pq_codes_dtype` | Shape `(N, m)` and storage type (`uint8` or `uint16`) of `pq_codes` |
-| `precision` | Arithmetic precision used (`int16` or `float32`) |
-| `build_time_seconds` | Wall-clock time (`time.perf_counter()`) to fit quantizer, train k-means, and encode the database |
+| Output field                        | Meaning                                                                                          |
+| :---------------------------------- | :----------------------------------------------------------------------------------------------- |
+| `database_vectors`                  | Number of encoded database vectors (`N`)                                                         |
+| `dimension`                         | Input vector dimension (`D`)                                                                     |
+| `ivf_clusters`                      | Number of IVF centroids (`nlist`)                                                                |
+| `pq_subvectors`                     | Number of PQ subspaces (`m`)                                                                     |
+| `pq_centroids_per_subvector`        | Number of PQ centroids per subspace (`k_star`)                                                   |
+| `bits_per_pq_code`                  | Bit width per PQ code (`ceil(log2(k_star))`)                                                     |
+| `pq_codes_shape` / `pq_codes_dtype` | Shape `(N, m)` and storage type (`uint8` or `uint16`) of `pq_codes`                              |
+| `precision`                         | Arithmetic precision used (`int16` or `float32`)                                                 |
+| `build_time_seconds`                | Wall-clock time (`time.perf_counter()`) to fit quantizer, train k-means, and encode the database |
 
 ## 7. Current limitations and next steps
 
