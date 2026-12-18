@@ -111,7 +111,7 @@ python run_bench.py --max-base 10000 --max-learn 5000 --nlist 64 --k-star 64
 
 ### Dataset expectations
 
-`load_sift_dataset` reads `<prefix>_base.fvecs`, `<prefix>_query.fvecs`, and `<prefix>_groundtruth.ivecs` from `--data-dir` (sourced from the [TEXMEX SIFT1M corpus](http://corpus-texmex.irisa.fr/)).
+`load_sift_dataset` reads `<prefix>_base.fvecs`, `<prefix>_query.fvecs`, and `<prefix>_groundtruth.ivecs` from `--data-dir` (downloaded from [Hugging Face `maknee/sift1m`](https://huggingface.co/datasets/maknee/sift1m), originally from the [TEXMEX SIFT1M corpus](http://corpus-texmex.irisa.fr/))[cite: 1].
 
 - In `run_bench.py`, `max_queries=0` and `require_learn=False` are passed.
 - If `<prefix>_learn.fvecs` exists, it is used to fit the quantizer and train the IVF/PQ codebooks; otherwise, `IVFPQIndex.build()` trains directly on the base database vectors.
