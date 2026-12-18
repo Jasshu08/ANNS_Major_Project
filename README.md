@@ -1,287 +1,145 @@
-# IVF-PQ Vector Search Accelerator --- Software Model
+# IVF-PQ Index Builder --- Software Model
 
-A Python implementation and benchmarking framework for an **Inverted
-File with Product Quantization (IVF-PQ)** approximate nearest-neighbour
-search system. The project models the main stages of an IVF-PQ search
-datapath and includes analytical estimates for selected
-hardware-oriented metrics.
+A Python implementation for the **indexing stage** of an **Inverted File with Product Quantization (IVF-PQ)** approximate nearest-neighbor search (ANNS) system. Inspired by the indexing pipeline in Song et al. (*IEEE TVLSI*, June 2025), this repository trains IVF and PQ codebooks, applies optional global `int16` affine quantization, and exports compressed PQ-encoded datasets in both original and cluster-contiguous memory layouts.
 
-> **Current status:** The software model, SIFT dataset loading
-> utilities, benchmark flow, and a basic build/query test are
-> implemented. The hardware metrics are currently analytical estimates;
-> this repository does not yet contain an RTL implementation or
-> FPGA/ASIC synthesis results.
+> **Current status:** Only the **IVF-PQ index stage** (quantizer fitting, k-means codebook training, residual computation, PQ encoding, and `.npz`/`.npy` export) and SIFT dataset loading utilities are currently implemented. Query-stage search (`nprobe` selection, ADC distance tables, Top-K logic), recall evaluation, synthetic data fallback, and FPGA/RTL hardware models are **not** included in this codebase.
 
 ## 1. Project overview
 
-The implementation follows this search flow:
+The implementation covers the four steps of the IVF-PQ **Index Stage**:
 
-1.  **IVF coarse search:** Calculate the query's distance to the IVF
-    centroids and select the `nprobe` closest clusters (Top-K I).
-2.  **PQ distance-table generation:** Compute lookup distances for each
-    subvector and each PQ codeword, relative to the selected IVF
-    centroid.
-3.  **Candidate scanning (ADC):** Read the PQ codes belonging to the
-    selected clusters in batches and obtain approximate distances
-    through lookup-table accesses.
-4.  **Top-K II selection:** Maintain and update the best `top2_k`
-    candidates while processing the batches.
-
-The index stores vectors as cluster-contiguous PQ-code blocks, alongside
-their original vector IDs. This supports sequential batch scanning in
-the software model.
+1. **Global affine quantization (`Quantizer`):** Fits a single global scale and offset over the training vectors (`int16` mode maps the observed range to `[-32767, 32767]`, while `float32` acts as a pass-through) and transforms both training and database vectors into the target domain.
+2. **IVF coarse clustering:** Runs batched k-means (`_kmeans`) on the quantized training vectors to produce `nlist` coarse centroids (`ivf_centroids`) and computes residual vectors (`x - centroid`).
+3. **PQ codebook training:** Splits residual vectors into `m` subvectors of dimension `d_sub = dim // m` and independently trains a `k_star`-centroid codebook (`pq_codebook`) for each subspace via k-means.
+4. **Database encoding & layout generation:** Assigns every database vector to its nearest IVF centroid (`ivf_assignments`), encodes its residual into `m` PQ indices (`pq_codes`, stored as `uint8` when `k_star <= 256` or `uint16` otherwise), and builds a cluster-contiguous layout (`flat_codes`, `flat_ids`, `cluster_offsets`, `cluster_lengths`) matching external-memory block storage.
 
 ## 2. Current implementation
 
-  -----------------------------------------------------------------------
-  Component                           Current functionality
-  ----------------------------------- -----------------------------------
-  `src/index.py`                      IVF-PQ configuration, float32/int16
-                                      quantization, k-means training, IVF
-                                      assignment, PQ codebook training,
-                                      PQ encoding, cluster-contiguous
-                                      storage, index save/load, exact
-                                      k-NN and recall@K utilities
-
-  `src/kernels.py`                    Top-K I selection, PQ ADC
-                                      batch-distance calculation,
-                                      two-stage Top-K II accumulator,
-                                      search pipeline, and analytical
-                                      cycle/bandwidth/latency estimation
-
-  `src/datasets.py`                   Readers for `.fvecs` and `.ivecs`
-                                      files and a SIFT dataset loader
-
-  `run_bench.py`                      SIFT or synthetic-data benchmark,
-                                      precision and `nlist` sweep, index
-                                      caching, recall and timing
-                                      measurements, CSV export
-
-  `test_ivfpq.py`                     Basic test of index construction,
-                                      internal array shapes, cluster
-                                      population, and query output shapes
-                                      for float32 and int16 modes
-  -----------------------------------------------------------------------
+| Component | Current functionality |
+| :--- | :--- |
+| `src/index.py` | `IVFPQConfig` validation, `Quantizer` (`float32` / `int16`), batched k-means (`_kmeans`, `_assign_nearest`), `IVFPQIndex` build/summary/save (`.npz` archive + `_pq_codes.npy`) |
+| `src/datasets.py` | Readers for `.fvecs` (`read_fvecs`) and `.ivecs` (`read_ivecs`) files and `load_sift_dataset` loader with optional row limits |
+| `run_bench.py` | CLI script to load a SIFT-formatted dataset, build an `IVFPQIndex`, measure build time, print index summary metadata, and export artifacts to disk |
 
 ### Supported modes and parameters
 
--   **Precision:** `float32` and `int16`.
--   **Vector dimension:** Configurable; the current test uses 128
-    dimensions.
--   **Product Quantization:** Configurable number of subvectors (`m`)
-    and codewords per subspace (`k_star`).
--   **IVF:** Configurable number of coarse clusters (`nlist`) and
-    clusters probed per query (`nprobe`).
--   **Candidate batch size:** `p3`, used when scanning PQ codes.
--   **Final result count:** Configurable through `top2_k`.
+All configuration options are defined in `IVFPQConfig` (`src/index.py`) and exposed via CLI flags in `run_bench.py`:
 
-The configuration and implementation are in `src/index.py`.
+- **Precision (`--precision`):** `int16` (default) or `float32`.
+- **Vector dimension (`dim`):** Inferred automatically from the loaded database vectors (`dim` must be positive and divisible by `m`).
+- **IVF clusters (`--nlist`):** Number of coarse Voronoi centroids (default: `1024`).
+- **PQ subvectors (`--m`):** Number of subvector partitions per vector (default: `32`).
+- **PQ centroids per subvector (`--k-star`):** Codebook size per subspace (default: `1024`, requiring `ceil(log2(k_star)) = 10` bits per code).
+- **K-means parameters (`--iterations`, `--batch-size`, `seed`):** Training iterations (default: `20`), assignment batch size (default: `8192`), and RNG seed (default: `42`).
 
 ## 3. Repository layout
 
-The source files use imports from a `src` package. A corresponding
-project layout is:
+`run_bench.py` supports importing from a `src` package (with a fallback to top-level imports if run directly alongside `datasets.py` and `index.py`):
 
-``` text
+```text
 project-root/
 ├── src/
 │   ├── __init__.py
 │   ├── datasets.py
-│   ├── index.py
-│   └── kernels.py
+│   └── index.py
 ├── data/
-│   ├── sift/
-│   │   ├── sift_base.fvecs
-│   │   ├── sift_learn.fvecs
-│   │   ├── sift_query.fvecs
-│   │   └── sift_groundtruth.ivecs
-│   └── cache/
-├── results/
-├── test_ivfpq.py
+│   └── sift/
+│       ├── sift_base.fvecs
+│       ├── sift_learn.fvecs        # optional; falls back to base vectors if absent
+│       ├── sift_query.fvecs
+│       └── sift_groundtruth.ivecs
+├── output/                         # generated index files (.npz and _pq_codes.npy)
 ├── run_bench.py
 └── README.md
 ```
 
-Keep large dataset files and generated cache/results out of Git unless
-the project specifically requires them. The exact folder layout may be
-adjusted as the project develops.
+Keep large dataset files and generated `output/` artifacts out of version control.
 
 ## 4. Requirements
 
--   Python 3.10 or later (the code uses modern type-hint syntax).
--   NumPy
--   Matplotlib and Pandas may be installed in the development
-    environment, but the currently supplied IVF-PQ source files
-    primarily require NumPy.
+- **Python 3.10 or later** (uses `str | Path` union type annotations).
+- **NumPy** (the only third-party dependency across all modules).
 
-Install the required package:
+Install NumPy:
 
-``` bash
+```bash
 python -m pip install numpy
 ```
 
 If you are using a virtual environment on Windows PowerShell:
 
-``` powershell
+```powershell
 python -m venv venv
 .\venv\Scripts\Activate.ps1
 python -m pip install numpy
 ```
 
-If PowerShell blocks virtual-environment activation, you can use Command
-Prompt instead:
+If PowerShell blocks script execution, use Command Prompt instead:
 
-``` cmd
+```cmd
 venv\Scripts\activate.bat
 ```
 
-## 5. Running the test
+## 5. Building an index
 
-From the project root, run:
+Run the indexing script from the project root with default settings:
 
-``` bash
-python -m pytest -q
-```
-
-If `pytest` is not installed:
-
-``` bash
-python -m pip install pytest
-```
-
-The current test builds a small synthetic database of 400 vectors with
-128 dimensions. It checks both `float32` and `int16` precision modes,
-verifies key IVF/PQ array shapes and confirms that a query returns five
-IDs and five distances.
-
-You can also run the test file directly:
-
-``` bash
-python test_ivfpq.py
-```
-
-Note: running the file directly only defines the test function; use
-`pytest` to execute it.
-
-## 6. Running the benchmark
-
-Run the benchmark from the project root:
-
-``` bash
+```bash
 python run_bench.py
 ```
 
-### Dataset mode
+### Command-line options
 
-The benchmark looks for the SIFT files under `data/sift/`:
-
--   `sift_base.fvecs`
--   `sift_learn.fvecs`
--   `sift_query.fvecs`
--   `sift_groundtruth.ivecs`
-
-The current benchmark requests the learn file (`require_learn=True`) and
-evaluates up to 200 queries. The dataset loader supports limiting the
-number of base, learn, and query vectors.
-
-If the base SIFT file is not found, the script falls back to synthetic
-128-dimensional data. In that fallback mode it uses a smaller `nlist`
-sweep and computes exact ground truth for the generated queries.
-
-### Current benchmark sweep
-
-The supplied benchmark runs both precision modes:
-
--   `float32`
--   `int16`
-
-For SIFT data, it sweeps `nlist` over:
-
-``` python
-[1024, 600, 400, 150, 80]
+```bash
+python run_bench.py \
+  --data-dir data/sift \
+  --prefix sift \
+  --output output/ivfpq_int16.npz \
+  --precision int16 \
+  --nlist 1024 \
+  --m 32 \
+  --k-star 1024 \
+  --iterations 20 \
+  --batch-size 8192
 ```
 
-For the synthetic fallback, it uses:
+For quick smoke tests on a subset of vectors, limit the number of loaded rows:
 
-``` python
-[64, 32]
+```bash
+python run_bench.py --max-base 10000 --max-learn 5000 --nlist 64 --k-star 64
 ```
 
-The current run uses `nprobe=20`, `p3=16`, and `top2_k=10`. These are
-experiment settings in `run_bench.py` and can be changed there.
+### Dataset expectations
 
-### Outputs
+`load_sift_dataset` reads `<prefix>_base.fvecs`, `<prefix>_query.fvecs`, and `<prefix>_groundtruth.ivecs` from `--data-dir`.
+- In `run_bench.py`, `max_queries=0` and `require_learn=False` are passed.
+- If `<prefix>_learn.fvecs` exists, it is used to fit the quantizer and train the IVF/PQ codebooks; otherwise, `IVFPQIndex.build()` trains directly on the base database vectors.
+- Note that the training set must contain at least `max(nlist, k_star)` vectors.
 
--   Trained indexes are cached under `data/cache/` as compressed `.npz`
-    files.
--   Benchmark results are written to `results/sift_sweep.csv`.
--   The console reports index build/load time, Python query time,
-    Recall@10, estimated bandwidth, and estimated hardware latency.
+## 6. Exported outputs & metrics
 
-The benchmark reuses a cached index when a matching cache file exists.
-Delete the relevant cache file if you want to force the index to be
-rebuilt after changing training-related settings or implementation code.
+Running `run_bench.py` saves two files and prints index metadata and build time to the console:
 
-## 7. Metrics currently reported
+1. **Compressed index archive (`--output`, default `output/ivfpq_int16.npz`):** Contains `dim`, `m`, `d_sub`, `k_star`, `nlist`, `precision`, `pq_code_bits`, `quantizer_scale`, `quantizer_offset`, `ivf_centroids`, `pq_codebook`, `ivf_assignments`, `pq_codes`, `cluster_offsets`, `cluster_lengths`, `flat_ids`, and `flat_codes`.
+2. **Standalone PQ codes (`<output_stem>_pq_codes.npy`):** Saved alongside the `.npz` file by default (`save_codes_npy=True`).
 
-  -----------------------------------------------------------------------
-  Metric                              Meaning
-  ----------------------------------- -----------------------------------
-  Build/load time                     Time taken to build an index or
-                                      load it from cache
+### Console summary fields
 
-  Python query time                   Average measured query execution
-                                      time in the Python implementation
+| Output field | Meaning |
+| :--- | :--- |
+| `database_vectors` | Number of encoded database vectors (`N`) |
+| `dimension` | Input vector dimension (`D`) |
+| `ivf_clusters` | Number of IVF centroids (`nlist`) |
+| `pq_subvectors` | Number of PQ subspaces (`m`) |
+| `pq_centroids_per_subvector` | Number of PQ centroids per subspace (`k_star`) |
+| `bits_per_pq_code` | Bit width per PQ code (`ceil(log2(k_star))`) |
+| `pq_codes_shape` / `pq_codes_dtype` | Shape `(N, m)` and storage type (`uint8` or `uint16`) of `pq_codes` |
+| `precision` | Arithmetic precision used (`int16` or `float32`) |
+| `build_time_seconds` | Wall-clock time (`time.perf_counter()`) to fit quantizer, train k-means, and encode the database |
 
-  Recall@10                           Fraction of the exact top-10
-                                      neighbours recovered by the
-                                      approximate search
+## 7. Current limitations and next steps
 
-  Estimated bandwidth                 Analytical estimate based on batch
-                                      size, ID width, PQ-code width, and
-                                      assumed clock frequency
-
-  Estimated hardware latency          Analytical cycle-based estimate
-                                      using the model's assumptions
-  -----------------------------------------------------------------------
-
-**Important distinction:** Python query time is a software execution
-measurement. Estimated bandwidth and hardware latency are model outputs,
-not measurements from a synthesized circuit. They should not be
-presented as FPGA/ASIC implementation results.
-
-## 8. Current limitations and next steps
-
-The following are natural next steps; they are not claimed as completed
-features:
-
--   Validate recall and runtime on the full intended SIFT dataset.
--   Run controlled experiments across `nlist`, `nprobe`, `k_star`,
-    precision, and `p3`.
--   Verify the analytical hardware equations against the reference paper
-    and document all assumptions.
--   Add correctness tests for distance calculations, Top-K ordering,
-    save/load consistency, and recall calculation.
--   Add repeated benchmark runs and summary statistics.
--   Develop and validate an RTL/hardware implementation if
-    hardware-level results are required.
--   Compare software estimates with synthesis, timing, resource, and
-    power reports once an RTL implementation is available.
-
-## 9. Reproducibility notes
-
--   The index configuration has a random seed (`seed`, default `42`).
--   The benchmark uses fixed random seeds for synthetic data.
--   Record the dataset version, parameter values, software versions, and
-    cache state when comparing results.
--   Do not compare a cached-index run with a fresh-build run as though
-    their build times measured the same operation.
-
-## 10. Project status
-
-This repository currently represents the **Python algorithmic model and
-preliminary benchmarking stage** of the IVF-PQ project. It provides a
-working foundation for experimenting with IVF-PQ search behaviour and
-hardware-oriented performance estimates. Further validation and hardware
-implementation are required before drawing conclusions about actual
-accelerator performance.
+- **No query-time search yet:** `src/index.py` explicitly omits query-time IVF coarse search (`nprobe`), ADC distance-table generation, Top-K sorting, and Recall@K evaluation.
+- **No hardware/RTL or analytical latency models:** Cycle counts, memory bandwidth estimates, and Verilog/FPGA implementations are not yet part of this repository.
+- **No synthetic dataset fallback:** A valid `.fvecs` base file must exist on disk before running `run_bench.py`.
+- **Future additions:** Implement the query pipeline (LCM/QPM/DCM software equivalent), add Recall@K evaluation against `sift_groundtruth.ivecs`, add unit tests for quantization/k-means/serialization, and validate against the FPGA architecture parameters.
